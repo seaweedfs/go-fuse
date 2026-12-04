@@ -22,6 +22,9 @@ type protocolServer struct {
 
 	kernelSettings InitIn
 
+	// initOut is a copy of the INIT reply, see Server.Dev.
+	initOut InitOut
+
 	opts *MountOptions
 
 	// in-flight notify-retrieve queries

@@ -3,6 +3,8 @@
 package fuse
 
 import (
+	"syscall"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -30,4 +32,18 @@ func (ms *Server) write(req *request) Status {
 		req.readResult.Done()
 	}
 	return ToStatus(err)
+}
+
+// Readers block in read(2), and cannot be woken: no Stop here.
+
+func (ms *Server) initWake() error { return nil }
+
+func (ms *Server) wake() {}
+
+func (ms *Server) unwake() {}
+
+func (ms *Server) closeWake() {}
+
+func (ms *Server) readFD(dest []byte) (int, error) {
+	return syscall.Read(ms.mountFd, dest)
 }

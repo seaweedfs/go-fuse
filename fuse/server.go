@@ -7,6 +7,7 @@
 package fuse
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -65,14 +66,49 @@ type Server struct {
 	reqPool sync.Pool
 
 	// Pool for raw requests data
-	readPool   sync.Pool
+	readPool sync.Pool
+
+	// reqMu protects reqReaders and the lifecycle state below.
 	reqMu      sync.Mutex
 	reqReaders int
 
+	// Lifecycle, protected by reqMu; stateCond is broadcast on every
+	// change of state, nloops or dead.
+	//
+	// A server is created in stateNew, and starts running when Serve (or
+	// Start) is called. Stop moves it to stateStopped: the readers exit, and
+	// the connection stays open. It ends in stateClosed, for good, when
+	// the connection is dead (unmounted: a reader saw ENODEV), when
+	// Shutdown is called, or when all readers have exited on their own.
+	// Serve returns once the state is stateClosed.
+	state     serverState
+	stateCond *sync.Cond
+	nloops    int  // number of running loop() goroutines
+	dead      bool // the kernel connection is gone: readers got ENODEV, or unmounted
+
+	// lifeMu serializes Stop, Start and Shutdown.
+	lifeMu sync.Mutex
+
 	singleReader bool
 	canSplice    bool
-	loops        sync.WaitGroup
 	serving      bool // for preventing duplicate Serve() calls
+
+	// finish runs once when the server is closed: it closes the
+	// device and calls OnUnmount. finished is closed afterwards.
+	finishOnce sync.Once
+	finished   chan struct{}
+
+	// Reader wakeup of a stoppable server, see readFD in server_linux.go.
+	// wakeFD is an eventfd that is readable while the server is stopped
+	// or closed; it is -1 for a server whose readers block in read(2).
+	// epollFDs is a pool of per-reader epoll instances.
+	wakeFD   int
+	wakeMu   sync.Mutex
+	epollFDs []int
+
+	// fromDev is set if the connection was negotiated before: there is
+	// no mount to wait for.
+	fromDev bool
 
 	// Used to implement WaitMount on macos.
 	ready chan error
@@ -143,8 +179,15 @@ func (ms *Server) Unmount() (err error) {
 	if err != nil {
 		return
 	}
+	// The connection is gone. If the server is not running (not
+	// served yet, or stopped), nothing would notice that.
+	ms.reqMu.Lock()
+	ms.markDeadLocked()
 	// Wait for event loops to exit.
-	ms.loops.Wait()
+	for ms.nloops > 0 {
+		ms.stateCond.Wait()
+	}
+	ms.reqMu.Unlock()
 	ms.mountPoint = ""
 	return err
 }
@@ -164,6 +207,39 @@ func alignSlice(buf []byte, alignedByte, blockSize, size uintptr) []byte {
 // See the "Mount styles" section in the package documentation if you want to
 // know about the inner workings of the mount process. Usually you do not.
 func NewServer(fs RawFileSystem, mountPoint string, opts *MountOptions) (*Server, error) {
+	ms := newServer(fs, opts)
+	mountPoint, err := absMountPoint(mountPoint)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := mount(mountPoint, ms.opts, ms.ready)
+	if err != nil {
+		return nil, err
+	}
+
+	ms.mountPoint = mountPoint
+	ms.mountFd = fd
+
+	if ms.opts.Stoppable {
+		if err := ms.initWake(); err != nil {
+			syscall.Close(fd)
+			return nil, fmt.Errorf("init reader wakeup: %v", err)
+		}
+	}
+	if code := ms.handleInit(); !code.Ok() {
+		syscall.Close(fd)
+		ms.closeWake()
+		// TODO - unmount as well?
+		return nil, fmt.Errorf("init: %s", code)
+	}
+
+	// Serve may be called now, either synchronously or asynchronously.
+	return ms, nil
+}
+
+// newServer applies the defaults to opts, and creates a Server that is not
+// attached to a connection yet.
+func newServer(fs RawFileSystem, opts *MountOptions) *Server {
 	if opts == nil {
 		opts = &MountOptions{
 			MaxBackground: _DEFAULT_BACKGROUND_TASKS,
@@ -225,7 +301,10 @@ func NewServer(fs RawFileSystem, mountPoint string, opts *MountOptions) (*Server
 		maxReaders:   maxReaders,
 		singleReader: useSingleReader,
 		ready:        make(chan error, 1),
+		finished:     make(chan struct{}),
+		wakeFD:       -1,
 	}
+	ms.stateCond = sync.NewCond(&ms.reqMu)
 	ms.reqPool.New = func() interface{} {
 		return &requestAlloc{
 			request: request{
@@ -246,32 +325,20 @@ func NewServer(fs RawFileSystem, mountPoint string, opts *MountOptions) (*Server
 		buf = alignSlice(buf, unsafe.Sizeof(WriteIn{}), logicalBlockSize, uintptr(targetSize))
 		return buf
 	}
+	return ms
+}
+
+// absMountPoint makes mountPoint absolute and clean.
+func absMountPoint(mountPoint string) (string, error) {
 	mountPoint = filepath.Clean(mountPoint)
 	if !filepath.IsAbs(mountPoint) {
 		cwd, err := os.Getwd()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		mountPoint = filepath.Clean(filepath.Join(cwd, mountPoint))
 	}
-	fd, err := mount(mountPoint, &o, ms.ready)
-	if err != nil {
-		return nil, err
-	}
-
-	ms.mountPoint = mountPoint
-	ms.mountFd = fd
-
-	if code := ms.handleInit(); !code.Ok() {
-		syscall.Close(fd)
-		// TODO - unmount as well?
-		return nil, fmt.Errorf("init: %s", code)
-	}
-
-	// This prepares for Serve being called somewhere, either
-	// synchronously or asynchronously.
-	ms.loops.Add(1)
-	return ms, nil
+	return mountPoint, nil
 }
 
 func escape(optionValue string) string {
@@ -353,10 +420,19 @@ func handleEINTR(fn func() error) (err error) {
 	return
 }
 
+// errStopped is returned by readFD if the wakeup fd became readable
+// while no request was queued: the server is stopping.
+var errStopped = errors.New("fuse: server stopped")
+
 // Returns a new request, or error. Returns
 // nil, OK if we have too many readers already.
 func (ms *Server) readRequest() (req *requestAlloc, code Status) {
 	ms.reqMu.Lock()
+	if ms.state >= stateStopped {
+		// Stopped or closed: the loop exits. (INIT is read in stateNew.)
+		ms.reqMu.Unlock()
+		return nil, OK
+	}
 	if ms.reqReaders > ms.maxReaders {
 		ms.reqMu.Unlock()
 		return nil, OK
@@ -372,11 +448,17 @@ func (ms *Server) readRequest() (req *requestAlloc, code Status) {
 	var n int
 	err := handleEINTR(func() error {
 		var err error
-		n, err = syscall.Read(ms.mountFd, dest)
+		n, err = ms.readFD(dest)
 		return err
 	})
 	if err != nil {
-		code = ToStatus(err)
+		if err == errStopped {
+			// Not a failure: the loop goes back to readRequest, which
+			// exits unless the server was started again meanwhile.
+			code = ENOENT
+		} else {
+			code = ToStatus(err)
+		}
 		ms.reqPool.Put(reqIface)
 		ms.reqMu.Lock()
 		ms.reqReaders--
@@ -405,8 +487,10 @@ func (ms *Server) readRequest() (req *requestAlloc, code Status) {
 		ms.readPool.Put(destIface)
 	}
 	ms.reqReaders--
-	if !ms.singleReader && ms.reqReaders <= 0 && !needsBackPressure {
-		ms.loops.Add(1)
+	// Do not spawn a reader if the server is stopping: Stop waits for
+	// nloops to drop to zero, and checks the state under reqMu.
+	if !ms.singleReader && ms.reqReaders <= 0 && !needsBackPressure && ms.state == stateRunning {
+		ms.nloops++
 		go ms.loop()
 	}
 
@@ -448,20 +532,52 @@ func (ms *Server) recordStats(req *request) {
 //
 // Each filesystem operation executes in a separate goroutine.
 func (ms *Server) Serve() {
+	ms.reqMu.Lock()
 	if ms.serving {
+		ms.reqMu.Unlock()
 		// Calling Serve() multiple times leads to a panic on unmount and fun
 		// debugging sessions ( https://github.com/hanwen/go-fuse/issues/512 ).
 		// Catch it early.
 		log.Panic("Serve() must only be called once, you have called it a second time")
 	}
 	ms.serving = true
+	// If Start or Stop was called before, the state is not stateNew,
+	// and the loops are not ours to start.
+	runLoop := ms.state == stateNew
+	if runLoop {
+		ms.state = stateRunning
+		ms.nloops++
+	}
+	ms.reqMu.Unlock()
 
-	ms.loop()
-	ms.loops.Wait()
+	if runLoop {
+		ms.loop()
+	}
 
+	// Wait until the server is closed. A stopped server is not closed:
+	// Serve keeps waiting for Start, or for the connection to die.
+	ms.reqMu.Lock()
+	for ms.state != stateClosed {
+		ms.stateCond.Wait()
+	}
+	ms.reqMu.Unlock()
+
+	ms.finish()
+}
+
+// finish releases the connection. It runs once, after the state is
+// stateClosed, so no loop is running and no new one can start.
+func (ms *Server) finish() {
+	ms.finishOnce.Do(ms.doFinish)
+	<-ms.finished
+}
+
+func (ms *Server) doFinish() {
+	defer close(ms.finished)
 	ms.writeMu.Lock()
 	syscall.Close(ms.mountFd)
 	ms.writeMu.Unlock()
+	ms.closeWake()
 
 	// shutdown in-flight cache retrieves.
 	//
@@ -483,10 +599,44 @@ func (ms *Server) Serve() {
 	ms.fileSystem.OnUnmount()
 }
 
-// Wait waits for the serve loop to exit. This should only be called
-// after Serve has been called, or it will hang indefinitely.
+type serverState int
+
+const (
+	stateNew serverState = iota // Serve or Start not called yet
+	stateRunning
+	stateStopped
+	stateClosed
+)
+
+// loopDone is called when a loop goroutine exits.
+func (ms *Server) loopDone() {
+	ms.reqMu.Lock()
+	ms.nloops--
+	// If the readers exit while the server is running, nothing reads
+	// requests any more: the server is finished, as before Stop existed.
+	// A stopped server stays open, unless the connection is dead.
+	if ms.nloops == 0 && (ms.state == stateRunning || ms.dead) {
+		ms.state = stateClosed
+	}
+	ms.stateCond.Broadcast()
+	ms.reqMu.Unlock()
+}
+
+// markDeadLocked records that the kernel connection is gone. Without
+// readers left, that closes the server.
+func (ms *Server) markDeadLocked() {
+	ms.dead = true
+	if ms.nloops == 0 {
+		ms.state = stateClosed
+	}
+	ms.stateCond.Broadcast()
+}
+
+// Wait waits until the server is closed and Serve has released the
+// connection. This should only be called after Serve has been called,
+// or it will hang indefinitely.
 func (ms *Server) Wait() {
-	ms.loops.Wait()
+	<-ms.finished
 }
 
 func (ms *Server) handleInit() Status {
@@ -542,7 +692,7 @@ func (ms *Server) handleInit() Status {
 // BenchmarkGoFuseReaddir         	    4074	    361568 ns/op
 // BenchmarkGoFuseReaddir-2       	    3511	    319765 ns/op
 func (ms *Server) loop() {
-	defer ms.loops.Done()
+	defer ms.loopDone()
 exit:
 	for {
 		req, errNo := ms.readRequest()
@@ -557,6 +707,9 @@ exit:
 			// Mount was killed. The obvious place to
 			// cancel outstanding requests is at the end
 			// of Serve, but that reader might be blocked.
+			ms.reqMu.Lock()
+			ms.dead = true
+			ms.reqMu.Unlock()
 			ms.cancelAll()
 			if ms.opts.Debug {
 				ms.opts.Logger.Printf("received ENODEV (unmount request), thread exiting")
@@ -918,6 +1071,10 @@ func (ms *Server) WaitMount() error {
 	err := <-ms.ready
 	if err != nil {
 		return err
+	}
+	if ms.fromDev {
+		// The connection is served already; there is nothing to poll for.
+		return nil
 	}
 	if parseFuseFd(ms.mountPoint) >= 0 {
 		// Magic `/dev/fd/N` mountpoint. We don't know the real mountpoint, so

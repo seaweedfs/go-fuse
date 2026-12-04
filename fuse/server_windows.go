@@ -4,7 +4,10 @@
 
 package fuse
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // Server exists on Windows only so that RawFileSystem implementations, whose
 // Init takes one, compile. There is no FUSE kernel transport here: mount
@@ -40,3 +43,13 @@ func (ms *Server) InodeRetrieveCache(node uint64, offset int64, dest []byte) (in
 func (ms *Server) EntryNotify(parent uint64, name string) Status { return ENOSYS }
 
 func (ms *Server) DeleteNotify(parent uint64, child uint64, name string) Status { return ENOSYS }
+
+func (ms *Server) Start() error { return fmt.Errorf("fuse: no kernel transport on windows") }
+
+func (ms *Server) Stop(ctx context.Context) error {
+	return fmt.Errorf("fuse: no kernel transport on windows")
+}
+
+func (ms *Server) Shutdown(ctx context.Context) error {
+	return fmt.Errorf("fuse: no kernel transport on windows")
+}

@@ -334,6 +334,14 @@ type MountOptions struct {
 	// directory's parent with "..". The file system must answer both.
 	EnableExportSupport bool
 
+	// Stoppable makes the server one that Server.Stop can stop, eg. to
+	// hand its connection to another process (see Server.Dev). Its
+	// readers then wait for requests in epoll_wait(2) on a non-blocking
+	// device instead of a blocking read(2), from which nothing but a
+	// request wakes them. A request that finds the readers idle pays for
+	// that with two more system calls. Linux only.
+	Stoppable bool
+
 	// DirectMount, if set, makes go-fuse first attempt to use syscall.Mount instead of
 	// fusermount to mount the filesystem. This will not update /etc/mtab
 	// but might be needed if fusermount is not available.

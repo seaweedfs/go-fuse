@@ -101,10 +101,9 @@ type Server struct {
 	// Reader wakeup of a stoppable server, see readFD in server_linux.go.
 	// wakeFD is an eventfd that is readable while the server is stopped
 	// or closed; it is -1 for a server whose readers block in read(2).
-	// epollFDs is a pool of per-reader epoll instances.
-	wakeFD   int
-	wakeMu   sync.Mutex
-	epollFDs []int
+	// epollFD is the epoll instance on which its readers wait.
+	wakeFD  int
+	epollFD int
 
 	// fromDev is set if the connection was negotiated before: there is
 	// no mount to wait for.
@@ -303,6 +302,7 @@ func newServer(fs RawFileSystem, opts *MountOptions) *Server {
 		ready:        make(chan error, 1),
 		finished:     make(chan struct{}),
 		wakeFD:       -1,
+		epollFD:      -1,
 	}
 	ms.stateCond = sync.NewCond(&ms.reqMu)
 	ms.reqPool.New = func() interface{} {
@@ -462,6 +462,11 @@ func (ms *Server) readRequest() (req *requestAlloc, code Status) {
 		ms.reqPool.Put(reqIface)
 		ms.reqMu.Lock()
 		ms.reqReaders--
+		if code == ENODEV || err == errStopped && ms.state >= stateStopped {
+			// Readers of a stoppable server wait together, and what ends
+			// this one wakes the others only one by one.
+			ms.wake()
+		}
 		ms.reqMu.Unlock()
 		return nil, code
 	}
